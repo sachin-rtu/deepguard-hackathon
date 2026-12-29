@@ -1,171 +1,118 @@
-# ==========================================
-# test_models.py - MODEL COMPARISON SUITE
-# ==========================================
-import torch
-import torch.nn as nn
-from torchvision import transforms, models
-import pandas as pd
+"""Summarize a saved comparison or evaluate both hackathon checkpoints locally."""
+
+import argparse
+import csv
+import random
+from collections import Counter
 from pathlib import Path
-import cv2
-import numpy as np
-from PIL import Image
 
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-print(f"🔬 Testing on device: {device}")
 
-# ==========================================
-# 1. ARCHITECTURES
-# ==========================================
-# Baseline ResNet18 (Spatial only)
-class BaselineResNet(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.model = models.resnet18(weights=None)
-        num_ftrs = self.model.fc.in_features
-        self.model.fc = nn.Sequential(
-            nn.Dropout(0.5),
-            nn.Linear(num_ftrs, 2)
+def select_videos(dataset, per_class, seed):
+    """Use a repeatable sample without relying on the filesystem traversal order."""
+    if per_class < 1:
+        raise ValueError("--per-class must be positive.")
+    rng = random.Random(seed)
+    selected = []
+    for label, folder in [("Real", "original_sequences"), ("Fake", "manipulated_sequences")]:
+        root = dataset / folder
+        videos = sorted(path for path in root.rglob("*.mp4") if path.is_file())
+        if len(videos) < per_class:
+            raise ValueError(f"Found {len(videos)} MP4 files under {root}, need {per_class}.")
+        for video in rng.sample(videos, per_class):
+            if label == "Real":
+                method = "N/A"
+            else:
+                # FF++ stores the method above the compression and videos directories.
+                parts = video.relative_to(root).parts
+                method = (
+                    parts[0]
+                    if len(parts) > 1 and parts[0] not in {"c0", "c23", "c40", "raw", "videos"}
+                    else "Unknown"
+                )
+            selected.append((video, label, method))
+    return selected
+
+
+def summarize(rows):
+    if not rows:
+        raise ValueError("No prediction rows to summarize.")
+    for name in ("baseline", "temporal"):
+        pairs = Counter((row["actual"], row[f"{name}_pred"]) for row in rows)
+        if any(label not in {"Real", "Fake"} for pair in pairs for label in pair):
+            raise ValueError("Labels must be Real or Fake.")
+        correct = pairs["Real", "Real"] + pairs["Fake", "Fake"]
+        print(
+            f"{name.title()}: {correct}/{len(rows)} correct ({correct / len(rows):.1%}), "
+            f"{pairs['Real', 'Fake']} false positives, {pairs['Fake', 'Real']} false negatives"
         )
-    def forward(self, x):
-        return self.model(x)
-
-# Advanced Temporal Model (CNN + BiLSTM + Transformer)
-class AdvancedDeepfakeDetector(nn.Module):
-    def __init__(self, num_frames=8, hidden_size=256, num_layers=2):
-        super().__init__()
-        resnet = models.resnet18(weights=None)
-        self.feature_extractor = nn.Sequential(*list(resnet.children())[:-1])
-        
-        self.lstm = nn.LSTM(
-            input_size=512, hidden_size=hidden_size, num_layers=num_layers,
-            batch_first=True, bidirectional=True, dropout=0.3
-        )
-        
-        lstm_out_dim = hidden_size * 2
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=lstm_out_dim, nhead=8, dim_feedforward=512, dropout=0.4, batch_first=True
-        )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=1)
-        
-        self.classifier = nn.Sequential(
-            nn.Linear(lstm_out_dim, 128),
-            nn.LayerNorm(128), nn.ReLU(), nn.Dropout(0.5), nn.Linear(128, 2)
-        )
-    
-    def forward(self, x):
-        batch_size, num_frames = x.shape[0], x.shape[1]
-        features = [self.feature_extractor(x[:, i]).view(batch_size, -1) for i in range(num_frames)]
-        features = torch.stack(features, dim=1)
-        lstm_out, _ = self.lstm(features)
-        transformer_out = self.transformer(lstm_out)
-        return self.classifier(torch.mean(transformer_out, dim=1))
-
-# ==========================================
-# 2. HELPER FUNCTIONS
-# ==========================================
-transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-])
-
-def extract_frames(video_path, num_frames=8):
-    cap = cv2.VideoCapture(str(video_path))
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    indices = np.linspace(0, total_frames - 1, num_frames, dtype=int)
-    
-    frames = []
-    for idx in indices:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-        ret, frame = cap.read()
-        if ret:
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            frames.append(transform(Image.fromarray(frame)))
-    cap.release()
-    
-    while len(frames) < num_frames:
-        frames.append(torch.zeros((3, 224, 224)))
-    return torch.stack(frames[:num_frames]).unsqueeze(0).to(device)
-
-def predict(model, tensor_input, is_temporal=False):
-    with torch.no_grad():
-        if not is_temporal:
-            # Baseline just looks at the middle frame
-            tensor_input = tensor_input[:, 4, :, :, :] 
-        outputs = model(tensor_input)
-        probs = torch.softmax(outputs, dim=1)
-        conf, pred = torch.max(probs, 1)
-        verdict = 'Fake' if pred.item() == 1 else 'Real'
-        return {'verdict': verdict, 'confidence': conf.item()}
-
-# ==========================================
-# 3. EXECUTION LOGIC (FIXED LOADING)
-# ==========================================
-print("📥 Loading models...")
-baseline_model = BaselineResNet().to(device)
-temporal_model = AdvancedDeepfakeDetector().to(device)
-
-# 1. Try to load Baseline
-try:
-    # IMPORTANT: Update this path if you uploaded it to Kaggle!
-    baseline_model.load_state_dict(torch.load('/kaggle/input/YOUR_DATASET_NAME/deepfake_resnet18_t4.pth', map_location=device))
-    print("✅ Baseline model loaded.")
-except Exception as e:
-    print("⚠️ Baseline model missing. It will guess randomly (expect ~50%).")
-
-# 2. Try to load Temporal
-try:
-    temporal_model.load_state_dict(torch.load('/kaggle/working/temporal_deepfake_detector_best.pth', map_location=device))
-    print("✅ Temporal model loaded successfully!")
-except Exception as e:
-    print(f"⚠️ Temporal load failed: {e}")
-
-baseline_model.eval()
-temporal_model.eval()
-
-# Grab 25 Real and 25 Fake videos
-test_videos = list(Path('/kaggle/working/dataset/original_sequences').rglob('*.mp4'))[:25] + \
-              list(Path('/kaggle/working/dataset/manipulated_sequences').rglob('*.mp4'))[:25]
-
-print(f"🎬 Testing on {len(test_videos)} videos...")
-
-results = []
-for video in test_videos:
-    actual = 'Real' if 'original' in str(video) else 'Fake'
-    fake_type = video.parent.parent.name if actual == 'Fake' else 'N/A'
-    
-    frames_tensor = extract_frames(video)
-    
-    base_res = predict(baseline_model, frames_tensor, is_temporal=False)
-    temp_res = predict(temporal_model, frames_tensor, is_temporal=True)
-    
-    results.append({
-        'video_name': video.name,
-        'actual': actual,
-        'fake_type': fake_type,
-        'baseline_pred': base_res['verdict'],
-        'baseline_conf': base_res['confidence'],
-        'temporal_pred': temp_res['verdict'],
-        'temporal_conf': temp_res['confidence'],
-        'baseline_correct': actual == base_res['verdict'],
-        'temporal_correct': actual == temp_res['verdict']
-    })
 
 
-# ==========================================
-# 4. METRICS & EXPORT
-# ==========================================
-df = pd.DataFrame(results)
-df.to_csv('/kaggle/working/model_comparison.csv', index=False)
+def compare(args):
+    videos = select_videos(args.dataset, args.per_class, args.seed)
+    if args.output.exists():
+        raise FileExistsError(f"Choose a new output path. {args.output} already exists.")
 
-baseline_acc = df['baseline_correct'].mean() * 100
-temporal_acc = df['temporal_correct'].mean() * 100
+    # Reading the archived results requires only the Python standard library.
+    from detectors import (
+        BASELINE_WEIGHTS,
+        TEMPORAL_WEIGHTS,
+        extract_frames,
+        fake_scores,
+        load_detector,
+    )
 
-print("\n" + "="*40)
-print("📊 TEST SUITE RESULTS")
-print("="*40)
-print(f"Baseline (ResNet) Accuracy: {baseline_acc:.1f}%")
-print(f"Temporal (Hybrid) Accuracy: {temporal_acc:.1f}%")
-print(f"🔥 Overall Improvement:     +{temporal_acc - baseline_acc:.1f}%")
-print("="*40)
-print("✅ Results exported to model_comparison.csv")
+    baseline = load_detector(args.baseline or BASELINE_WEIGHTS)
+    temporal = load_detector(args.temporal or TEMPORAL_WEIGHTS, temporal=True)
+    rows = []
+    for path, label, method in videos:
+        _, frames = extract_frames(path)
+        # Preserve the historical comparison rule: sample 5 vs. the full sequence.
+        center = len(frames) // 2
+        scores = {
+            "baseline": fake_scores(baseline, frames[center : center + 1])[0],
+            "temporal": fake_scores(temporal, frames.unsqueeze(0))[0],
+        }
+        row = {"video_name": path.name, "actual": label, "fake_type": method}
+        for name, score in scores.items():
+            prediction = "Fake" if score > 0.5 else "Real"
+            row[f"{name}_pred"] = prediction
+            row[f"{name}_conf"] = max(score, 1 - score)
+        for name in scores:
+            row[f"{name}_correct"] = row[f"{name}_pred"] == label
+        rows.append(row)
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("x", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Saved {args.output}")
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--summary", type=Path, help="Existing predictions CSV to check")
+    source.add_argument(
+        "--dataset", type=Path, help="Root containing both FF++ sequence folders"
+    )
+    parser.add_argument("--baseline", type=Path, help="ResNet18 state dictionary")
+    parser.add_argument("--temporal", type=Path, help="Temporal state dictionary")
+    parser.add_argument("--per-class", type=int, default=25)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--output", type=Path, default=Path("runs/model_comparison.csv"))
+    args = parser.parse_args()
+    try:
+        if args.summary:
+            with args.summary.open(newline="", encoding="utf-8-sig") as stream:
+                rows = list(csv.DictReader(stream))
+        else:
+            rows = compare(args)
+        summarize(rows)
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

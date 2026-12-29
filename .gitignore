@@ -1,10 +1,40 @@
+# Python and local tooling
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# Local credentials
+.env
+.env.*
+!.env.example
+kaggle.json
+*.pem
+
+# Trained checkpoints and local data
 *.pth
 *.pt
 *.ckpt
-__pycache__/
-*.pyc
-.ipynb_checkpoints/
+*.safetensors
+weights/
 *.mp4
 *.avi
+*.mov
+*.mkv
+*.webm
 videos/
 test_videos/
+dataset/
+data/
+*.zip
+
+# Runtime files and private exports
+.gradio/
+flagged/
+runs/
+dg_v*_cache*/
+dg_v*_results*/

@@ -1,28 +1,40 @@
-# 📊 Model Architecture Comparison Results
+# Hackathon model comparison
 
-This document contains the empirical testing results comparing our initial **Baseline CNN** against our advanced **Hybrid Temporal Architecture** (CNN + BiLSTM + Transformer). 
+[Project overview](README.md) · [Archived predictions](model_comparison.csv) · [Separate compression study](research/README.md)
 
-Testing was conducted on an isolated subset of 50 videos (25 Original, 25 Manipulated) from the FaceForensics++ (c23 compression) dataset to evaluate generalization on unseen data.
+The original hackathon run used 25 genuine and 25 manipulated FaceForensics++ videos at c23. These counts come directly from the saved labels and predictions.
 
-## 🏆 Overall Performance
+| Model | Genuine classified correctly | Manipulated classified correctly | False positives | False negatives | Accuracy |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ResNet18 baseline | 25/25 | 0/25 | 0 | 25 | 25/50 (50%) |
+| ResNet18 + BiLSTM + Transformer | 16/25 | 25/25 | 9 | 0 | 41/50 (82%) |
 
-| Model Architecture | Spatial Analysis | Temporal Analysis | Accuracy | Status |
-| :--- | :---: | :---: | :---: | :--- |
-| **Baseline (ResNet18)** | ✅ Yes | ❌ No | **50.0%** | Deprecated |
-| **Hybrid (CNN + BiLSTM + ViT)** | ✅ Yes | ✅ Yes | **82.0%** | **Deployed to Production** |
+The temporal model caught all 25 manipulated videos and flagged nine genuine videos. The baseline labeled every video as real. The observed difference was 16 correct predictions, or 32 percentage points.
 
-**Net Improvement:** Our temporal model achieved a **+32.0%** increase in absolute accuracy, effectively proving that deepfake artifacts are significantly more detectable over time (sequence analysis) rather than in isolated spatial frames.
+## How to interpret the archive
 
-## 🔬 Per-Type Manipulation Accuracy
-*How the Temporal Model performed against specific deepfake generation methods:*
+- The original comparison script could continue after a checkpoint failed to load. The CSV contains no checkpoint identifiers or loading logs, so the state of the models in this run is uncertain.
+- Every manipulated row lists `c23` in the `fake_type` column. This is a compression setting. The archive cannot support separate accuracy estimates for each manipulation method.
+- The original script took the first files returned by the filesystem. The sample is small and the train/test separation cannot be verified from the CSV.
+- The comparison baseline used the fifth of eight sampled frames. The [interactive demo](Gradio.py) averages all eight scores. The [compression study](research/README.md) uses different detectors and reports ROC AUC.
 
-| Manipulation Method | Temporal Model Accuracy | Notes |
-| :--- | :---: | :--- |
-| **Deepfakes** (Autoencoder) | 88.0% | Consistently detected via blending boundary artifacts. |
-| **FaceSwap** (Graphics-based) | 92.0% | High confidence due to rigid facial landmarks over time. |
-| **Face2Face** (Reenactment) | 76.0% | Detected through micro-expression temporal desync. |
-| **NeuralTextures** (GAN-based) | 72.0% | Hardest to detect; identified via lighting/shadow flickering. |
+To recalculate the counts without loading any models, run the following from the repository root.
 
-## 📂 Artifacts
-* The raw prediction data for all 50 videos is available in `docs/model_comparison.csv`.
-* The final weights for the deployed model are located at `weights/temporal_deepfake_detector_best.pth`.
+```bash
+python3 test_models.py --summary model_comparison.csv
+```
+
+## Run a new comparison
+
+Install the [demo dependencies](README.md#run-the-demo). Supply compatible trained state dictionaries for both [models](detectors.py) and an authorized FaceForensics++ subset with `original_sequences/` and `manipulated_sequences/` under the dataset directory. Point the script at a subset containing only the split and compression setting you want to evaluate.
+
+```bash
+python test_models.py \
+  --dataset /path/to/ffpp-subset \
+  --baseline /path/to/deepfake_resnet18_t4.pth \
+  --temporal /path/to/temporal_deepfake_detector_best.pth \
+  --per-class 25 --seed 0 \
+  --output runs/comparison.csv
+```
+
+The script samples from sorted MP4 paths using the supplied seed. This creates a fresh comparison and may select different clips from the archived run. It stops if weights are missing or incompatible, a sample cannot be decoded, or the output already exists. Keep generated per-video files in the ignored `runs/` directory.
